@@ -802,6 +802,11 @@ namespace CtrlIt
         public static void Http(string ip) { Start("http://" + Bracketed(ip) + "/", null, "the browser"); }
         public static void Https(string ip) { Start("https://" + Bracketed(ip) + "/", null, "the browser"); }
 
+        public static void CcmLogsFolder(string ip)
+        {
+            Start("explorer.exe", "\\\\" + UncHost(ip) + "\\C$\\Windows\\CCM\\Logs", "the CCM Logs folder");
+        }
+
         public static void Share(string ip)
         {
             Start("explorer.exe", "\\\\" + UncHost(ip), "the file share");
@@ -1012,11 +1017,11 @@ if ($isLocal) {
     Write-Host ('Running on ' + $remote + ' via remote PowerShell (WinRM)...') -ForegroundColor DarkGray
 }
 Write-Host ''
-function On([scriptblock]$sb) {
-    if ($isLocal) { & $sb; return }
+function On([scriptblock]$sb, [object[]]$ArgumentList = @()) {
+    if ($isLocal) { & $sb @ArgumentList; return }
     $errs = $null
     try {
-        Invoke-Command -ComputerName $remote -ScriptBlock $sb -ErrorVariable errs -ErrorAction SilentlyContinue
+        Invoke-Command -ComputerName $remote -ScriptBlock $sb -ArgumentList $ArgumentList -ErrorVariable errs -ErrorAction SilentlyContinue
     } catch {
         $errs = @($_)
     }
@@ -1280,6 +1285,434 @@ On {
 
     }
 
+    // ------------------------------------------------ SCCM patching scripts
+    //
+    // From SCCM-Patching-Commands.txt. All run on the target through the
+    // remote header's On { } helper (WinRM), or directly on this PC.
+
+    static class SccmScripts
+    {
+        public const string Connectivity = @"
+Write-Host 'WinRM (needed for everything in this menu):' -ForegroundColor Cyan
+try { Test-WSMan -ComputerName $remote -ErrorAction Stop | Out-String -Width 200 }
+catch { Write-Host $_ -ForegroundColor Red }
+On {
+    Get-Service -Name CcmExec, BITS, wuauserv -ErrorAction SilentlyContinue |
+        Format-Table Name, DisplayName, Status, StartType -AutoSize | Out-String -Width 200
+    if (-not (Get-Service -Name CcmExec -ErrorAction SilentlyContinue)) { 'The SCCM client (CcmExec) is not installed on ' + $env:COMPUTERNAME + '.' }
+}
+";
+
+        public const string Uptime = @"
+On {
+    Get-CimInstance Win32_OperatingSystem |
+        Select-Object CSName, Caption, Version, LastBootUpTime,
+            @{ n='Uptime'; e={ $t = (Get-Date) - $_.LastBootUpTime; '{0} days {1} hours {2} minutes' -f $t.Days, $t.Hours, $t.Minutes } } |
+        Format-List | Out-String -Width 200
+}
+";
+
+        public const string RebootPending = @"
+On {
+    '=== According to the SCCM client ==='
+    try {
+        ([wmiclass]'root\ccm\ClientSDK:CCM_ClientUtilities').DetermineIfRebootPending() |
+            Select-Object RebootPending, IsHardRebootPending | Format-List | Out-String -Width 200
+    } catch { 'Could not ask the SCCM client: ' + $_.Exception.Message }
+    '=== According to Windows (registry markers) ==='
+    [pscustomobject]@{
+        CBS_RebootPending            = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+        WindowsUpdate_RebootRequired = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+    } | Format-List | Out-String -Width 200
+}
+";
+
+        public const string Required = @"
+On {
+
+    $st = @{ 0='Available'; 1='Available'; 2='Submitted'; 3='Detecting'; 4='Pre-download'; 5='Downloading';
+             6='Waiting to install'; 7='Installing'; 8='Pending soft reboot'; 9='Pending hard reboot';
+             10='Waiting for reboot'; 11='Verifying'; 12='Install complete'; 13='Error';
+             14='Waiting for maintenance window'; 15='Waiting for user logon'; 16='Waiting for user logoff';
+             17='Waiting for job user logon'; 18='Waiting for user reconnect'; 19='Pending user logoff';
+             20='Pending update'; 21='Waiting to retry'; 22='Waiting for presentation mode off';
+             23='Waiting for orchestration' }
+    $view = @('ArticleID',
+        @{ n='State'; e={ $s = $st[[int]$_.EvaluationState]; if ($s) { $s } else { $_.EvaluationState } } },
+        @{ n='%'; e={ $_.PercentComplete } },
+        @{ n='Error'; e={ if ($_.ErrorCode) { '0x{0:X8}' -f $_.ErrorCode } } },
+        'Name')
+
+    $u = @(Get-CimInstance -Namespace root\ccm\ClientSDK -ClassName CCM_SoftwareUpdate -Filter 'ComplianceState = 0' -ErrorAction Stop)
+    'Required updates: ' + $u.Count
+    if ($u.Count) { $u | Sort-Object ArticleID | Format-Table $view -AutoSize | Out-String -Width 250 }
+}
+";
+
+        public const string AllStatus = @"
+On {
+
+    $st = @{ 0='Available'; 1='Available'; 2='Submitted'; 3='Detecting'; 4='Pre-download'; 5='Downloading';
+             6='Waiting to install'; 7='Installing'; 8='Pending soft reboot'; 9='Pending hard reboot';
+             10='Waiting for reboot'; 11='Verifying'; 12='Install complete'; 13='Error';
+             14='Waiting for maintenance window'; 15='Waiting for user logon'; 16='Waiting for user logoff';
+             17='Waiting for job user logon'; 18='Waiting for user reconnect'; 19='Pending user logoff';
+             20='Pending update'; 21='Waiting to retry'; 22='Waiting for presentation mode off';
+             23='Waiting for orchestration' }
+    $view = @('ArticleID',
+        @{ n='State'; e={ $s = $st[[int]$_.EvaluationState]; if ($s) { $s } else { $_.EvaluationState } } },
+        @{ n='%'; e={ $_.PercentComplete } },
+        @{ n='Error'; e={ if ($_.ErrorCode) { '0x{0:X8}' -f $_.ErrorCode } } },
+        'Name')
+
+    $u = @(Get-CimInstance -Namespace root\ccm\ClientSDK -ClassName CCM_SoftwareUpdate -ErrorAction Stop)
+    'Updates the SCCM client knows about: ' + $u.Count
+    if ($u.Count) { $u | Sort-Object ArticleID | Format-Table $view -AutoSize | Out-String -Width 250 }
+}
+";
+
+        public const string Watch = @"
+do {
+    $r = @(On {
+
+    $st = @{ 0='Available'; 1='Available'; 2='Submitted'; 3='Detecting'; 4='Pre-download'; 5='Downloading';
+             6='Waiting to install'; 7='Installing'; 8='Pending soft reboot'; 9='Pending hard reboot';
+             10='Waiting for reboot'; 11='Verifying'; 12='Install complete'; 13='Error';
+             14='Waiting for maintenance window'; 15='Waiting for user logon'; 16='Waiting for user logoff';
+             17='Waiting for job user logon'; 18='Waiting for user reconnect'; 19='Pending user logoff';
+             20='Pending update'; 21='Waiting to retry'; 22='Waiting for presentation mode off';
+             23='Waiting for orchestration' }
+    $view = @('ArticleID',
+        @{ n='State'; e={ $s = $st[[int]$_.EvaluationState]; if ($s) { $s } else { $_.EvaluationState } } },
+        @{ n='%'; e={ $_.PercentComplete } },
+        @{ n='Error'; e={ if ($_.ErrorCode) { '0x{0:X8}' -f $_.ErrorCode } } },
+        'Name')
+
+        $u = @(Get-CimInstance -Namespace root\ccm\ClientSDK -ClassName CCM_SoftwareUpdate -ErrorAction Stop)
+        [pscustomobject]@{
+            Text = ($u | Sort-Object ArticleID | Format-Table $view -AutoSize | Out-String -Width 250)
+            Busy = @($u | Where-Object { (@(2..7) + 11) -contains [int]$_.EvaluationState }).Count
+            Count = $u.Count
+        }
+    })
+    if ($r.Count -eq 0) { break }
+    Clear-Host
+    Write-Host ((Get-Date).ToString() + '  -  ' + $remote + '  -  ' + $r[0].Count + ' updates') -ForegroundColor Cyan
+    $r[0].Text
+    $busy = $r[0].Busy
+    if ($busy) {
+        Write-Host ($busy.ToString() + ' still downloading or installing - refreshing every 30 seconds. Press Ctrl+C to stop.') -ForegroundColor DarkGray
+        Start-Sleep -Seconds 30
+    } else {
+        Write-Host 'Nothing is downloading or installing.' -ForegroundColor Green
+    }
+} while ($busy)
+";
+
+        public const string Errors = @"
+On {
+    $u = @(Get-CimInstance -Namespace root\ccm\ClientSDK -ClassName CCM_SoftwareUpdate -Filter 'EvaluationState = 13' -ErrorAction Stop)
+    if ($u.Count -eq 0) { 'No updates are in the Error state.'; return }
+    $u | Select-Object ArticleID, @{ n='ErrorHex'; e={ '0x{0:X8}' -f $_.ErrorCode } }, Name |
+        Format-Table -AutoSize | Out-String -Width 250
+    'Search for the ErrorHex code online, or check UpdatesHandler.log.'
+}
+";
+
+        public const string History = @"
+On {
+    $s = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+    $n = $s.GetTotalHistoryCount()
+    if ($n -eq 0) { 'No Windows Update history.'; return }
+    $s.QueryHistory(0, [Math]::Min($n, 50)) | Where-Object { $_.Title } | Select-Object -First 15 Date,
+        @{ n='Result'; e={ switch ([int]$_.ResultCode) { 1 {'In progress'} 2 {'Succeeded'} 3 {'Succeeded with errors'} 4 {'Failed'} 5 {'Aborted'} default { $_.ResultCode } } } },
+        Title | Format-Table -AutoSize -Wrap | Out-String -Width 250
+}
+";
+
+        public const string InstallAll = @"
+
+function Confirm-Target([string]$what) {
+    Write-Host ''
+    $a = Read-Host ($what + ' on ' + $remote + '? Type YES to continue')
+    if ($a -ne 'YES') { Write-Host 'Cancelled.' -ForegroundColor Yellow; return $false }
+    return $true
+}
+
+On {
+    $u = @(Get-WmiObject -Namespace root\ccm\ClientSDK -Class CCM_SoftwareUpdate -Filter 'ComplianceState = 0')
+    'Required updates: ' + $u.Count
+    $u | Select-Object ArticleID, Name | Format-Table -AutoSize | Out-String -Width 250
+}
+if (-not (Confirm-Target 'Install ALL required updates')) { return }
+On {
+    $u = @(Get-WmiObject -Namespace root\ccm\ClientSDK -Class CCM_SoftwareUpdate -Filter 'ComplianceState = 0')
+    if ($u.Count -eq 0) { 'Nothing to install.'; return }
+    $r = ([wmiclass]'root\ccm\ClientSDK:CCM_SoftwareUpdatesManager').InstallUpdates([System.Management.ManagementObject[]]$u)
+    if ($r.ReturnValue -eq 0) { 'Install of ' + $u.Count + ' update(s) started. Use ""Watch install progress"" to follow it.' }
+    else { 'InstallUpdates returned ' + $r.ReturnValue + ' - the install did not start.' }
+}
+";
+
+        public const string InstallSelected = @"
+
+function Confirm-Target([string]$what) {
+    Write-Host ''
+    $a = Read-Host ($what + ' on ' + $remote + '? Type YES to continue')
+    if ($a -ne 'YES') { Write-Host 'Cancelled.' -ForegroundColor Yellow; return $false }
+    return $true
+}
+
+On {
+    $u = @(Get-WmiObject -Namespace root\ccm\ClientSDK -Class CCM_SoftwareUpdate -Filter 'ComplianceState = 0')
+    'Required updates: ' + $u.Count
+    $u | Select-Object ArticleID, Name | Format-Table -AutoSize | Out-String -Width 250
+}
+$in = Read-Host 'KB numbers to install, separated by commas or spaces (for example 5048661, 5048685)'
+$kbs = @([regex]::Matches([string]$in, '\d{6,8}') | ForEach-Object { $_.Value })
+if ($kbs.Count -eq 0) { Write-Host 'No KB numbers entered - cancelled.' -ForegroundColor Yellow; return }
+if (-not (Confirm-Target ('Install KB' + ($kbs -join ', KB')))) { return }
+On {
+    param($kbs)
+    $u = @(Get-WmiObject -Namespace root\ccm\ClientSDK -Class CCM_SoftwareUpdate -Filter 'ComplianceState = 0' |
+        Where-Object { $kbs -contains $_.ArticleID })
+    $missing = @($kbs | Where-Object { @($u | ForEach-Object { $_.ArticleID }) -notcontains $_ })
+    if ($missing.Count) { 'Not in the required list (already installed, or not deployed to this machine): KB' + ($missing -join ', KB') }
+    if ($u.Count -eq 0) { 'Nothing to install.'; return }
+    $r = ([wmiclass]'root\ccm\ClientSDK:CCM_SoftwareUpdatesManager').InstallUpdates([System.Management.ManagementObject[]]$u)
+    if ($r.ReturnValue -eq 0) { 'Install of ' + $u.Count + ' update(s) started. Use ""Watch install progress"" to follow it.' }
+    else { 'InstallUpdates returned ' + $r.ReturnValue + ' - the install did not start.' }
+} -ArgumentList (,$kbs)
+";
+
+        public const string TriggerPolicy = @"
+On {
+    param($ids)
+    foreach ($id in $ids) {
+        try { ([wmiclass]'root\ccm:SMS_Client').TriggerSchedule($id) | Out-Null; 'Triggered ' + $id }
+        catch { 'Failed to trigger ' + $id + ': ' + $_.Exception.Message }
+    }
+    'The client works through these in the background over the next few minutes.'
+} -ArgumentList (,@('{00000000-0000-0000-0000-000000000021}', '{00000000-0000-0000-0000-000000000022}'))
+";
+
+        public const string TriggerScan = @"
+On {
+    param($ids)
+    foreach ($id in $ids) {
+        try { ([wmiclass]'root\ccm:SMS_Client').TriggerSchedule($id) | Out-Null; 'Triggered ' + $id }
+        catch { 'Failed to trigger ' + $id + ': ' + $_.Exception.Message }
+    }
+    'The client works through these in the background over the next few minutes.'
+} -ArgumentList (,@('{00000000-0000-0000-0000-000000000113}'))
+";
+
+        public const string TriggerDeploy = @"
+On {
+    param($ids)
+    foreach ($id in $ids) {
+        try { ([wmiclass]'root\ccm:SMS_Client').TriggerSchedule($id) | Out-Null; 'Triggered ' + $id }
+        catch { 'Failed to trigger ' + $id + ': ' + $_.Exception.Message }
+    }
+    'The client works through these in the background over the next few minutes.'
+} -ArgumentList (,@('{00000000-0000-0000-0000-000000000108}'))
+";
+
+        public const string TriggerAll = @"
+On {
+    param($ids)
+    foreach ($id in $ids) {
+        try { ([wmiclass]'root\ccm:SMS_Client').TriggerSchedule($id) | Out-Null; 'Triggered ' + $id }
+        catch { 'Failed to trigger ' + $id + ': ' + $_.Exception.Message }
+    }
+    'The client works through these in the background over the next few minutes.'
+} -ArgumentList (,@('{00000000-0000-0000-0000-000000000021}', '{00000000-0000-0000-0000-000000000022}', '{00000000-0000-0000-0000-000000000113}', '{00000000-0000-0000-0000-000000000108}'))
+";
+
+        public const string RestartCcm = @"
+On {
+    foreach ($n in @('CcmExec')) { 'Restarting ' + $n + '...'; Restart-Service -Name $n -Force }
+    Get-Service -Name 'CcmExec' | Format-Table Name, DisplayName, Status -AutoSize | Out-String -Width 200
+}
+";
+
+        public const string RestartBits = @"
+On {
+    foreach ($n in @('BITS')) { 'Restarting ' + $n + '...'; Restart-Service -Name $n -Force }
+    Get-Service -Name 'BITS' | Format-Table Name, DisplayName, Status -AutoSize | Out-String -Width 200
+}
+";
+
+        public const string RestartWu = @"
+On {
+    foreach ($n in @('wuauserv')) { 'Restarting ' + $n + '...'; Restart-Service -Name $n -Force }
+    Get-Service -Name 'wuauserv' | Format-Table Name, DisplayName, Status -AutoSize | Out-String -Width 200
+}
+";
+
+        public const string RestartAll = @"
+On {
+    foreach ($n in @('BITS', 'wuauserv', 'CcmExec')) { 'Restarting ' + $n + '...'; Restart-Service -Name $n -Force }
+    Get-Service -Name 'BITS', 'wuauserv', 'CcmExec' | Format-Table Name, DisplayName, Status -AutoSize | Out-String -Width 200
+}
+";
+
+        public const string KillCcm = @"
+
+function Confirm-Target([string]$what) {
+    Write-Host ''
+    $a = Read-Host ($what + ' on ' + $remote + '? Type YES to continue')
+    if ($a -ne 'YES') { Write-Host 'Cancelled.' -ForegroundColor Yellow; return $false }
+    return $true
+}
+
+if (-not (Confirm-Target 'Force-kill the SMS Agent Host (CcmExec) process and start it again')) { return }
+On {
+    $procId = (Get-CimInstance Win32_Service -Filter ""Name='CcmExec'"").ProcessId
+    if ($procId -gt 0) { 'Killing process ' + $procId + '...'; Stop-Process -Id $procId -Force; Start-Sleep -Seconds 5 }
+    Start-Service CcmExec
+    Get-Service CcmExec | Format-Table Name, DisplayName, Status -AutoSize | Out-String -Width 200
+}
+";
+
+        public const string RegistryPol = @"
+
+function Confirm-Target([string]$what) {
+    Write-Host ''
+    $a = Read-Host ($what + ' on ' + $remote + '? Type YES to continue')
+    if ($a -ne 'YES') { Write-Host 'Cancelled.' -ForegroundColor Yellow; return $false }
+    return $true
+}
+
+Write-Host 'This backs up Registry.pol to C:\Windows\Temp, deletes it and runs gpupdate /force to rebuild it.'
+Write-Host '(A corrupt Registry.pol often breaks SCCM update scans, for example 0x80004005 or 0x87D00692.)'
+if (-not (Confirm-Target 'Reset Registry.pol')) { return }
+On {
+    $pol = ""$env:windir\System32\GroupPolicy\Machine\Registry.pol""
+    if (Test-Path $pol) {
+        $bak = ""$env:windir\Temp\Registry.pol.$(Get-Date -Format yyyyMMdd_HHmmss).bak""
+        Copy-Item $pol $bak
+        Remove-Item $pol -Force
+        'Registry.pol backed up to ' + $bak + ' and deleted.'
+    } else { 'Registry.pol not found - running gpupdate anyway.' }
+    cmd /c ""echo N| gpupdate /force""
+    'Next: wait a minute, then run Client actions > Run all four.'
+}
+";
+
+        public const string RegistryPolCheck = @"
+On {
+    $pol = ""$env:windir\System32\GroupPolicy\Machine\Registry.pol""
+    if (Test-Path $pol) { Get-Item $pol | Select-Object FullName, Length, LastWriteTime | Format-List | Out-String -Width 200 }
+    else { 'Registry.pol does not exist yet - run gpupdate /force and check again.' }
+}
+";
+
+        public const string LogDeployment = @"
+function Show-CcmLog([string]$name) {
+    On {
+        param($name)
+        $path = Join-Path $env:windir ('CCM\Logs\' + $name)
+        if (-not (Test-Path $path)) { 'Not found: ' + $path + ' (is the SCCM client installed?)'; return }
+        '=== ' + $path + ' (last 40 entries) ==='
+        Get-Content $path -Tail 40 | ForEach-Object {
+            if ($_ -match '<!\[LOG\[(.*?)\]LOG\]!><time=""([0-9:]+)[^""]*"" date=""([^""]+)""') { $matches[3] + ' ' + $matches[2] + '  ' + $matches[1] }
+            elseif ($_ -match '^(.*?)\]LOG\]!><time=""([0-9:]+)[^""]*"" date=""([^""]+)""') { $matches[3] + ' ' + $matches[2] + '  ' + $matches[1] }
+            else { $_ }
+        } | Out-String -Width 250
+    } -ArgumentList $name
+}
+
+Show-CcmLog 'UpdatesDeployment.log'
+";
+
+        public const string LogHandler = @"
+function Show-CcmLog([string]$name) {
+    On {
+        param($name)
+        $path = Join-Path $env:windir ('CCM\Logs\' + $name)
+        if (-not (Test-Path $path)) { 'Not found: ' + $path + ' (is the SCCM client installed?)'; return }
+        '=== ' + $path + ' (last 40 entries) ==='
+        Get-Content $path -Tail 40 | ForEach-Object {
+            if ($_ -match '<!\[LOG\[(.*?)\]LOG\]!><time=""([0-9:]+)[^""]*"" date=""([^""]+)""') { $matches[3] + ' ' + $matches[2] + '  ' + $matches[1] }
+            elseif ($_ -match '^(.*?)\]LOG\]!><time=""([0-9:]+)[^""]*"" date=""([^""]+)""') { $matches[3] + ' ' + $matches[2] + '  ' + $matches[1] }
+            else { $_ }
+        } | Out-String -Width 250
+    } -ArgumentList $name
+}
+
+Show-CcmLog 'UpdatesHandler.log'
+";
+
+        public const string LogScan = @"
+function Show-CcmLog([string]$name) {
+    On {
+        param($name)
+        $path = Join-Path $env:windir ('CCM\Logs\' + $name)
+        if (-not (Test-Path $path)) { 'Not found: ' + $path + ' (is the SCCM client installed?)'; return }
+        '=== ' + $path + ' (last 40 entries) ==='
+        Get-Content $path -Tail 40 | ForEach-Object {
+            if ($_ -match '<!\[LOG\[(.*?)\]LOG\]!><time=""([0-9:]+)[^""]*"" date=""([^""]+)""') { $matches[3] + ' ' + $matches[2] + '  ' + $matches[1] }
+            elseif ($_ -match '^(.*?)\]LOG\]!><time=""([0-9:]+)[^""]*"" date=""([^""]+)""') { $matches[3] + ' ' + $matches[2] + '  ' + $matches[1] }
+            else { $_ }
+        } | Out-String -Width 250
+    } -ArgumentList $name
+}
+
+Show-CcmLog 'ScanAgent.log'
+";
+
+        public const string LogWua = @"
+function Show-CcmLog([string]$name) {
+    On {
+        param($name)
+        $path = Join-Path $env:windir ('CCM\Logs\' + $name)
+        if (-not (Test-Path $path)) { 'Not found: ' + $path + ' (is the SCCM client installed?)'; return }
+        '=== ' + $path + ' (last 40 entries) ==='
+        Get-Content $path -Tail 40 | ForEach-Object {
+            if ($_ -match '<!\[LOG\[(.*?)\]LOG\]!><time=""([0-9:]+)[^""]*"" date=""([^""]+)""') { $matches[3] + ' ' + $matches[2] + '  ' + $matches[1] }
+            elseif ($_ -match '^(.*?)\]LOG\]!><time=""([0-9:]+)[^""]*"" date=""([^""]+)""') { $matches[3] + ' ' + $matches[2] + '  ' + $matches[1] }
+            else { $_ }
+        } | Out-String -Width 250
+    } -ArgumentList $name
+}
+
+Show-CcmLog 'WUAHandler.log'
+";
+
+        public const string RestartNow = @"
+
+function Confirm-Target([string]$what) {
+    Write-Host ''
+    $a = Read-Host ($what + ' on ' + $remote + '? Type YES to continue')
+    if ($a -ne 'YES') { Write-Host 'Cancelled.' -ForegroundColor Yellow; return $false }
+    return $true
+}
+
+if (-not (Confirm-Target 'RESTART')) { return }
+if ($isLocal) { Restart-Computer -Force }
+else { Restart-Computer -ComputerName $remote -Force; 'Restart sent to ' + $remote + '.' }
+";
+
+        public const string RestartWait = @"
+
+function Confirm-Target([string]$what) {
+    Write-Host ''
+    $a = Read-Host ($what + ' on ' + $remote + '? Type YES to continue')
+    if ($a -ne 'YES') { Write-Host 'Cancelled.' -ForegroundColor Yellow; return $false }
+    return $true
+}
+
+if (-not (Confirm-Target 'RESTART and wait until it is back')) { return }
+if ($isLocal) { Restart-Computer -Force; return }
+'Restarting ' + $remote + ' and waiting until WinRM answers again (up to 20 minutes)...'
+$start = Get-Date
+Restart-Computer -ComputerName $remote -Force -Wait -For WinRM -Timeout 1200
+if ($?) { 'Back online after ' + [int]((Get-Date) - $start).TotalMinutes + ' minute(s).' }
+";
+
+    }
+
     // ------------------------------------------------------------------ popup
 
     class IpPopup : Form
@@ -1397,7 +1830,7 @@ On {
             table.RowStyles.Clear();
             table.ColumnStyles.Clear();
             table.ColumnCount = ips.Count;
-            table.RowCount = 15;
+            table.RowCount = 16;
 
             for (int col = 0; col < ips.Count; col++)
             {
@@ -1424,6 +1857,7 @@ On {
                 table.Controls.Add(MakeButton("Open file share", ip, Actions.Share), col, row++);
                 table.Controls.Add(MakeSubmenuButton("Network tests", ip, FillNetTests), col, row++);
                 table.Controls.Add(MakeSubmenuButton("Remote PowerShell", ip, FillRemote), col, row++);
+                table.Controls.Add(MakeSubmenuButton("SCCM patching", ip, FillSccm), col, row++);
                 table.Controls.Add(MakeSubmenuButton("PsTools", ip, FillPsTools), col, row++);
                 table.Controls.Add(MakeButton("Copy", ip, Actions.Copy), col, row++);
             }
@@ -1673,6 +2107,63 @@ On {
             m.Add(wsfc);
         }
 
+        // SCCM client patching on the target (SCCM-Patching-Commands.txt).
+        void FillSccm(ToolStripItemCollection m, string ip)
+        {
+            ToolStripMenuItem chk = MakeGroup("Checks");
+            chk.DropDownItems.Add(Ps("WinRM and client services   (CcmExec, BITS, Windows Update)", ip, "SCCM connectivity", SccmScripts.Connectivity, true));
+            chk.DropDownItems.Add(Ps("Uptime and last boot", ip, "Uptime", SccmScripts.Uptime, true));
+            chk.DropDownItems.Add(Ps("Is a reboot pending?   (SCCM and Windows)", ip, "Reboot pending", SccmScripts.RebootPending, true));
+            m.Add(chk);
+
+            ToolStripMenuItem upd = MakeGroup("Updates");
+            upd.DropDownItems.Add(Ps("Required updates   (what Software Center shows)", ip, "Required updates", SccmScripts.Required, true));
+            upd.DropDownItems.Add(Ps("Status of all updates", ip, "Update status", SccmScripts.AllStatus, true));
+            upd.DropDownItems.Add(Ps("Watch install progress   (refreshes every 30 s)", ip, "Install progress", SccmScripts.Watch, true));
+            upd.DropDownItems.Add(Ps("Failed updates with error codes", ip, "Failed updates", SccmScripts.Errors, true));
+            upd.DropDownItems.Add(new ToolStripSeparator());
+            upd.DropDownItems.Add(Ps("Recently installed   (Windows Update history)", ip, "Update history", SccmScripts.History, true));
+            upd.DropDownItems.Add(Ps("Installed hotfixes   (Get-HotFix)", ip, "Hotfixes", PsScripts.Hotfixes, true));
+            m.Add(upd);
+
+            ToolStripMenuItem inst = MakeGroup("Install");
+            inst.DropDownItems.Add(Ps("Install ALL required updates...", ip, "Install all updates", SccmScripts.InstallAll, true));
+            inst.DropDownItems.Add(Ps("Install selected KBs...", ip, "Install selected updates", SccmScripts.InstallSelected, true));
+            m.Add(inst);
+
+            ToolStripMenuItem act = MakeGroup("Client actions");
+            act.DropDownItems.Add(Ps("Machine policy retrieval and evaluation", ip, "Machine policy cycle", SccmScripts.TriggerPolicy, true));
+            act.DropDownItems.Add(Ps("Software updates scan", ip, "Software updates scan", SccmScripts.TriggerScan, true));
+            act.DropDownItems.Add(Ps("Software updates deployment evaluation", ip, "Deployment evaluation", SccmScripts.TriggerDeploy, true));
+            act.DropDownItems.Add(Ps("Run all four", ip, "Client actions", SccmScripts.TriggerAll, true));
+            m.Add(act);
+
+            ToolStripMenuItem fix = MakeGroup("Remediation");
+            fix.DropDownItems.Add(Ps("Restart SMS Agent Host   (CcmExec)", ip, "Restart CcmExec", SccmScripts.RestartCcm, true));
+            fix.DropDownItems.Add(Ps("Restart BITS", ip, "Restart BITS", SccmScripts.RestartBits, true));
+            fix.DropDownItems.Add(Ps("Restart Windows Update   (wuauserv)", ip, "Restart Windows Update", SccmScripts.RestartWu, true));
+            fix.DropDownItems.Add(Ps("Restart all three", ip, "Restart services", SccmScripts.RestartAll, true));
+            fix.DropDownItems.Add(Ps("Kill a stuck CcmExec and start it again...", ip, "Kill CcmExec", SccmScripts.KillCcm, true));
+            fix.DropDownItems.Add(new ToolStripSeparator());
+            fix.DropDownItems.Add(Ps("Reset Registry.pol and gpupdate /force...", ip, "Reset Registry.pol", SccmScripts.RegistryPol, true));
+            fix.DropDownItems.Add(Ps("Check Registry.pol was rebuilt", ip, "Registry.pol", SccmScripts.RegistryPolCheck, true));
+            m.Add(fix);
+
+            ToolStripMenuItem logs = MakeGroup("Logs");
+            logs.DropDownItems.Add(Ps("UpdatesDeployment.log   (deployments and installs)", ip, "UpdatesDeployment.log", SccmScripts.LogDeployment, true));
+            logs.DropDownItems.Add(Ps("UpdatesHandler.log   (download and install of each update)", ip, "UpdatesHandler.log", SccmScripts.LogHandler, true));
+            logs.DropDownItems.Add(Ps("ScanAgent.log   (update scans)", ip, "ScanAgent.log", SccmScripts.LogScan, true));
+            logs.DropDownItems.Add(Ps("WUAHandler.log   (scan against WSUS / SUP)", ip, "WUAHandler.log", SccmScripts.LogWua, true));
+            logs.DropDownItems.Add(new ToolStripSeparator());
+            logs.DropDownItems.Add(Cmd("Open the CCM Logs folder", ip, Actions.CcmLogsFolder));
+            m.Add(logs);
+
+            ToolStripMenuItem boot = MakeGroup("Reboot");
+            boot.DropDownItems.Add(Ps("Restart now...", ip, "Restart", SccmScripts.RestartNow, true));
+            boot.DropDownItems.Add(Ps("Restart and wait until it is back...", ip, "Restart and wait", SccmScripts.RestartWait, true));
+            m.Add(boot);
+        }
+
         // Is the point over this dropdown or any submenu opened from it?
         static bool OverMenu(ToolStripDropDown dd, Point c)
         {
@@ -1711,7 +2202,7 @@ On {
     static class AppInfo
     {
         public const string Name = "CtrlIt";
-        public const string Version = "1.0.0";
+        public const string Version = "1.1.0";
         public const string Author = "ctrlittools";
         public const string Website = "https://github.com/ctrlittools/CtrlIt";
         public const string Donate = "https://ko-fi.com/ctrlittools";

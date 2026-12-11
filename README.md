@@ -22,6 +22,7 @@ CtrlIt is a tiny tray app for sysadmins and network engineers. It works wherever
 | Connect | RDP, SSH, open in browser (http / https), open file share (`\\host`) |
 | Network tests (from your PC) | Test a TCP port, test common ports, Resolve-DnsName (plain / -Type A / -Server), your connections to it and the owning process, route (Find-NetRoute), ARP / neighbour entry |
 | Remote PowerShell (on the target) | IP configuration, NICs, NIC errors and discards, routes, ARP cache, listening ports and established connections with owning process, firewall profiles and rules, OS details, hotfixes, processes, services, stopped automatic services, event log errors (24 h), CPU / memory / disk latency counters, disks and volumes, storage reliability counters, failover cluster, nodes and resources |
+| SCCM patching (on the target) | WinRM and client service checks, uptime, reboot pending (SCCM and Windows), required updates, status of all updates, live install progress, failed updates with hex error codes, Windows Update history, install all or selected KBs, client actions (machine policy, update scan, deployment evaluation), restart CcmExec / BITS / Windows Update, kill a stuck CcmExec, reset Registry.pol with gpupdate, update logs (UpdatesDeployment, UpdatesHandler, ScanAgent, WUAHandler), open the CCM Logs folder, restart (and wait until it is back) |
 | PsTools | PsExec (remote cmd, ipconfig), PsInfo, PsLoggedOn, PsList, PsService |
 
 ## Download
@@ -33,6 +34,7 @@ Requires Windows 10 or 11 (or Windows Server 2016 or later) with .NET Framework 
 ## Requirements for some actions
 
 - **Remote PowerShell** actions need WinRM enabled on the target (`Enable-PSRemoting`, on by default on Windows Server) and admin rights there. When you hover an IP address, CtrlIt looks up its name first, because WinRM won't accept a bare IP unless it's in TrustedHosts.
+- **SCCM patching** actions need the Configuration Manager (SCCM) client on the target, plus the same WinRM and admin rights as Remote PowerShell. Installs, resetting Registry.pol, killing CcmExec and restarts ask you to type YES first.
 - **PsTools** aren't part of Windows and can't be bundled. Download [PsTools](https://learn.microsoft.com/sysinternals/downloads/pstools) and put the files next to `ctrlit.exe`, in `C:\PSTools`, or anywhere on your PATH. If they aren't found, CtrlIt runs them from Microsoft's `\\live.sysinternals.com` share.
 - **Elevated windows:** to read text from windows running as administrator, run CtrlIt as administrator too.
 
